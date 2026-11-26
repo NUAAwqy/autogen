@@ -1,11 +1,11 @@
 import inspect
 from dataclasses import dataclass
 from functools import partial
-from typing import Annotated, List
+from typing import Annotated, Any, Dict, List
 
 import pytest
 from autogen_core import CancellationToken
-from autogen_core._function_utils import get_typed_signature
+from autogen_core._function_utils import get_function_schema, get_typed_signature, type2description
 from autogen_core.tools import BaseTool, FunctionTool
 from autogen_core.tools._base import ToolSchema
 from pydantic import BaseModel, Field, ValidationError, model_serializer
@@ -589,3 +589,192 @@ async def test_func_tool_with_dataclass_conversion_failure() -> None:
 
     with pytest.raises(ValidationError, match="Field required"):
         await tool.run_json(test_input, CancellationToken())
+
+
+# --- Annotated metadata: pydantic FieldInfo and non-string metadata (issue #8421) ---
+
+
+class _DescribedMetadata:
+    """Metadata object that is not a string and exposes a ``description`` attribute."""
+
+    def __init__(self, description: str) -> None:
+        self.description = description
+
+
+class _DescriptionlessMetadata:
+    """Metadata object without any description, e.g. a constraint or a validator."""
+
+
+def test_type2description_plain_annotation() -> None:
+    assert type2description("arg", int) == "arg"
+
+
+def test_type2description_string_metadata() -> None:
+    assert type2description("arg", Annotated[int, "An arg"]) == "An arg"
+
+
+def test_type2description_pydantic_field_info() -> None:
+    assert type2description("query", Annotated[str, Field(description="SQL search term")]) == "SQL search term"
+
+
+def test_type2description_pydantic_field_info_without_description() -> None:
+    # A FieldInfo without a description must not raise; the parameter name is the fallback.
+    assert type2description("limit", Annotated[int, Field(default=10)]) == "limit"
+    assert type2description("limit", Annotated[int, Field(gt=0)]) == "limit"
+    assert type2description("limit", Annotated[int, Field(description="")]) == "limit"
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Annotated[int, 42],
+        Annotated[List[int], ["a", "b"]],
+        Annotated[Dict[str, Any], {"internal": True}],
+        Annotated[str, None],
+        Annotated[float, _DescriptionlessMetadata()],
+    ],
+)
+def test_type2description_non_string_metadata(annotation: Any) -> None:
+    assert type2description("arg", annotation) == "arg"
+
+
+def test_type2description_string_after_constraint() -> None:
+    annotation = Annotated[float, Field(gt=0.0), _DescriptionlessMetadata(), "Normalized score"]
+    assert type2description("score", annotation) == "Normalized score"
+
+
+def test_type2description_uses_metadata_order() -> None:
+    annotation = Annotated[float, Field(description="Field description"), "String description"]
+    assert type2description("score", annotation) == "Field description"
+
+    annotation = Annotated[float, "String description", Field(description="Field description")]
+    assert type2description("score", annotation) == "String description"
+
+
+def test_type2description_duck_typed_description() -> None:
+    assert type2description("ratio", Annotated[float, _DescribedMetadata("Normalized ratio")]) == "Normalized ratio"
+
+
+def test_type2description_ignores_non_string_duck_typed_description() -> None:
+    class _BadDescription:
+        description = 42
+
+    assert type2description("arg", Annotated[int, _BadDescription()]) == "arg"
+
+
+def test_func_tool_pydantic_field_description() -> None:
+    def my_function(query: Annotated[str, Field(description="SQL search term")]) -> str:
+        return "result"
+
+    tool = FunctionTool(my_function, description="Function tool.")
+    field = tool.args_type().model_fields["query"]
+    assert field.description == "SQL search term"
+    assert field.annotation is str
+    assert field.is_required() is True
+    properties = tool.args_type().model_json_schema()["properties"]
+    assert properties["query"]["description"] == "SQL search term"
+
+
+@pytest.mark.asyncio
+async def test_func_tool_pydantic_field_runs() -> None:
+    def my_function(limit: Annotated[int, Field(gt=0, description="Max rows to fetch")]) -> str:
+        return f"{limit} rows"
+
+    tool = FunctionTool(my_function, description="Function tool.")
+    assert await tool.run_json({"limit": 10}, CancellationToken()) == "10 rows"
+
+
+def test_func_tool_pydantic_field_signature_defaults() -> None:
+    # The example from the issue.
+    def my_function(
+        query: Annotated[str, Field(description="SQL search term")],
+        limit: Annotated[int, Field(default=10, description="Max rows to fetch")] = 10,
+    ) -> str:
+        return "records"
+
+    tool = FunctionTool(my_function, description="Query a database.")
+    fields = tool.args_type().model_fields
+    assert fields["query"].description == "SQL search term"
+    assert fields["limit"].description == "Max rows to fetch"
+    assert fields["query"].is_required() is True
+    assert fields["limit"].is_required() is False
+    assert fields["limit"].default == 10
+
+
+@pytest.mark.asyncio
+async def test_func_tool_pydantic_field_signature_defaults_runs() -> None:
+    def my_function(
+        query: Annotated[str, Field(description="SQL search term")],
+        limit: Annotated[int, Field(default=10, description="Max rows to fetch")] = 10,
+    ) -> str:
+        return f"{query}:{limit}"
+
+    tool = FunctionTool(my_function, description="Query a database.")
+    assert await tool.run_json({"query": "select 1"}, CancellationToken()) == "select 1:10"
+    assert await tool.run_json({"query": "select 1", "limit": 3}, CancellationToken()) == "select 1:3"
+
+
+def test_func_tool_non_string_metadata_does_not_raise() -> None:
+    def my_function(
+        limit: Annotated[int, {"internal": True}],
+        page: Annotated[int, 1],
+        tags: Annotated[List[str], ["a", "b"]],
+        note: Annotated[str, None],
+    ) -> str:
+        return "result"
+
+    tool = FunctionTool(my_function, description="Function tool.")
+    fields = tool.args_type().model_fields
+    assert fields["limit"].description == "limit"
+    assert fields["page"].description == "page"
+    assert fields["tags"].description == "tags"
+    assert fields["note"].description == "note"
+    assert all(field.is_required() is True for field in fields.values())
+    properties = tool.args_type().model_json_schema()["properties"]
+    assert properties["limit"]["type"] == "integer"
+    assert properties["tags"]["type"] == "array"
+
+
+@pytest.mark.asyncio
+async def test_func_tool_non_string_metadata_runs() -> None:
+    def my_function(
+        limit: Annotated[int, {"internal": True}],
+        tags: Annotated[List[str], ["a", "b"]],
+    ) -> str:
+        return f"{limit}:{','.join(tags)}"
+
+    tool = FunctionTool(my_function, description="Function tool.")
+    assert await tool.run_json({"limit": 2, "tags": ["x", "y"]}, CancellationToken()) == "2:x,y"
+
+
+def test_func_tool_mixed_string_and_object_metadata() -> None:
+    def my_function(
+        score: Annotated[float, Field(gt=0.0), "Normalized score"],
+        ratio: Annotated[float, _DescribedMetadata("Normalized ratio")],
+    ) -> str:
+        return "result"
+
+    tool = FunctionTool(my_function, description="Function tool.")
+    fields = tool.args_type().model_fields
+    assert fields["score"].description == "Normalized score"
+    assert fields["ratio"].description == "Normalized ratio"
+
+
+def test_get_function_schema_with_pydantic_field() -> None:
+    def my_function(query: Annotated[str, Field(description="SQL search term")], limit: int) -> None:
+        return None
+
+    schema = get_function_schema(my_function, description="function")
+    properties = schema["function"]["parameters"]["properties"]
+    assert properties["query"]["description"] == "SQL search term"
+    assert properties["limit"]["description"] == "limit"
+
+
+def test_get_function_schema_with_non_string_metadata() -> None:
+    def my_function(tags: Annotated[List[str], ["a", "b"]]) -> None:
+        return None
+
+    schema = get_function_schema(my_function, description="function")
+    properties = schema["function"]["parameters"]["properties"]
+    assert properties["tags"]["description"] == "tags"
+    assert properties["tags"]["type"] == "array"

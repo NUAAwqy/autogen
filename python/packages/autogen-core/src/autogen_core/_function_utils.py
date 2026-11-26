@@ -23,6 +23,7 @@ from typing import (
 )
 
 from pydantic import BaseModel, Field, TypeAdapter, create_model  # type: ignore
+from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 from typing_extensions import Literal
 
@@ -117,16 +118,73 @@ class ToolFunction(BaseModel):
     function: Annotated[Function, Field(description="Function under tool")]
 
 
+def _description_from_metadata_item(item: Any) -> Optional[str]:
+    """Extract the description carried by a single ``typing.Annotated`` metadata item.
+
+    Args:
+        item: A metadata item of an ``Annotated`` annotation.
+
+    Returns:
+        The description carried by the item, or ``None`` if the item carries no description.
+        An empty string is treated as "no description".
+    """
+    if isinstance(item, str):
+        return item or None
+
+    if isinstance(item, FieldInfo):
+        # ``Annotated[T, Field(description="...")]``, the idiomatic pydantic/FastAPI pattern.
+        description = item.description
+        return description if isinstance(description, str) and description else None
+
+    # Any other duck-typed object exposing a string ``description`` (custom constraints, validators).
+    description = getattr(item, "description", None)
+    return description if isinstance(description, str) and description else None
+
+
 def type2description(k: str, v: Union[Annotated[Type[Any], str], Type[Any]]) -> str:
-    # handles Annotated
-    if hasattr(v, "__metadata__"):
-        retval = v.__metadata__[0]
-        if isinstance(retval, str):
-            return retval
-        else:
-            raise ValueError(f"Invalid description {retval} for parameter {k}, should be a string.")
-    else:
+    """Get the description of a parameter from its type annotation.
+
+    For ``Annotated`` types the metadata is scanned in order and the first item carrying a
+    description is used. An item carries a description when it is:
+
+    - a non-empty string, e.g. ``Annotated[int, "The number to double."]``;
+    - a :class:`pydantic.fields.FieldInfo` with a non-empty string ``description``, e.g.
+      ``Annotated[int, Field(description="The number to double.")]``;
+    - any other object with a non-empty string ``description`` attribute.
+
+    Metadata that carries no description -- pydantic constraints such as ``Gt``, validators,
+    dictionaries, numbers, lists, ``None``, ... -- is skipped instead of raising, because such
+    metadata is valid and commonly combined with a description or used on its own. When no
+    metadata item carries a description, the parameter name is used.
+
+    Args:
+        k: The name of the parameter.
+        v: The annotation of the parameter.
+
+    Returns:
+        The description of the parameter.
+
+    Examples:
+
+        .. code-block:: python
+
+            from typing import Annotated
+
+            from pydantic import Field
+
+            type2description("a", Annotated[int, "Parameter a"])  # "Parameter a"
+            type2description("a", Annotated[int, Field(description="Parameter a")])  # "Parameter a"
+            type2description("a", Annotated[int, Field(gt=0)])  # "a"
+            type2description("a", Annotated[int, {"internal": True}])  # "a"
+    """
+    metadata = getattr(v, "__metadata__", None)
+    if metadata is None:
         return k
+    for item in metadata:
+        description = _description_from_metadata_item(item)
+        if description is not None:
+            return description
+    return k
 
 
 def get_parameter_json_schema(k: str, v: Any, default_values: Dict[str, Any]) -> Dict[str, Any]:
